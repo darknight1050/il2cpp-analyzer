@@ -61,7 +61,7 @@ async function analyze() {
             doc.original || doc.stacktrace,
           );
 
-          if (version) {
+          if (!doc.gameVersion && version) {
             console.log(version);
             doc.gameVersion = version;
             changed = true;

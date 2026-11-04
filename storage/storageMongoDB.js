@@ -145,7 +145,13 @@ const getCrash = async (crashId, includeOriginal = false) => {
 };
 
 const storeCrash = async (crashId, crash) => {
-    let gameVersion = getBeatsaberVersionFromBuildId(crash.libIl2CppBuildID);
+    // Get game version from the crash
+    let gameVersion = typeof crash.gameVersion === "string"
+        ? crash.gameVersion.trim() || undefined
+        : undefined;
+    if (gameVersion === undefined) {
+        gameVersion = getBeatsaberVersionFromBuildId(crash.libIl2CppBuildID);
+    }
     if (gameVersion === undefined) {
         // Try to get game version from stacktrace
         gameVersion = getBeatsaberVersionFromStacktrace(crash.stacktrace);
