@@ -10,33 +10,41 @@ const Struct = require("structron"),
     PositionalBuffer = require("./positionalBuffer");
 require("./types");
 
-const DWARFDebugLineHeader = new Struct()
-    .addMember(Struct.TYPES.UINT, "unit_length")
-    .addMember(Struct.TYPES.USHORT, "version")
-    .addMember(Struct.TYPES.UINT, "header_length")
-    .addMember(Struct.TYPES.BYTE, "minimum_instruction_length")
-    .addMember(Struct.TYPES.BYTE, "maximum_operations_per_instruction")
-    .addMember(Struct.TYPES.BYTE, "default_is_stmt")
-    .addMember(Struct.TYPES.SBYTE, "line_base")
-    .addMember(Struct.TYPES.BYTE, "line_range")
-    .addMember(Struct.TYPES.BYTE, "opcode_base");
+const readDWARFLineHeader = (buffer) => {
+    const unit_length = buffer.readUInt32();
+    const version = buffer.readUInt16();
+    return {
+        unit_length,
+        version,
+        header_length: buffer.readUInt32(),
+        minimum_instruction_length: buffer.readUInt8(),
+        // Only DWARF 4 and later encode the maximum operation count.
+        maximum_operations_per_instruction: version >= 4 ? buffer.readUInt8() : 1,
+        default_is_stmt: buffer.readUInt8(),
+        line_base: buffer.readInt8(),
+        line_range: buffer.readUInt8(),
+        opcode_base: buffer.readUInt8(),
+    };
+};
 
 const isAddressInDIE = (debugInformationEntry, address) => {
     const ranges =
         debugInformationEntry.attributes[DWARFEncodings.DW_AT_ranges];
     if (ranges) {
         for (const range of ranges) {
-            if (address >= range[0] && address <= range[1]) return true;
+            if (address >= range[0] && address < range[1]) return true;
         }
     }
     const low_pc =
         debugInformationEntry.attributes[DWARFEncodings.DW_AT_low_pc];
     const high_pc =
         debugInformationEntry.attributes[DWARFEncodings.DW_AT_high_pc];
-    if (low_pc && high_pc) {
-        if (address >= low_pc && address <= high_pc) return true;
-    }
-    return false;
+    return (
+        low_pc !== undefined &&
+        high_pc !== undefined &&
+        address >= low_pc &&
+        address < high_pc
+    );
 };
 
 const searchDIE = (debugInformationEntry, address) => {
@@ -145,7 +153,7 @@ const searchDWARFLines = (inBuffer, sections, addresses) => {
 
 const readDWARFLineCU = (inBuffer, sections, offset) => {
     const buffer = inBuffer.copy(sections[".debug_line"].offset + offset);
-    const header = buffer.readStruct(DWARFDebugLineHeader);
+    const header = readDWARFLineHeader(buffer);
     const standard_opcode_count = header.opcode_base - 1;
     const standard_opcode_lengths = [standard_opcode_count];
     for (let i = 0; i < standard_opcode_count; i++)
@@ -396,6 +404,7 @@ const readDWARFInfoCUStart = (inBuffer, sections, offset) => {
         debugInformationEntry.attributes[attribute.name] = readDWARFAttribute(
             buffer,
             sections,
+            header,
             debugInformationEntry,
             attribute
         );
@@ -440,6 +449,7 @@ const readDWARFInfoCUFull = (compilationUnit, sections) => {
                     readDWARFAttribute(
                         buffer,
                         sections,
+                        header,
                         debugInformationEntry,
                         attribute
                     );
@@ -546,22 +556,27 @@ const readUConstant = (form, value) => {
 const readDWARFAttribute = (
     buffer,
     sections,
+    header,
     debugInformationEntry,
     attribute
 ) => {
     const form = attribute.form;
-    const value = readDWARFForm(buffer, form);
+    const value = readDWARFForm(buffer, form, header);
     switch (attribute.name) {
         case DWARFEncodings.DW_AT_name:
         case DWARFEncodings.DW_AT_comp_dir: {
             return readDWARFString(buffer, sections, form, value);
         }
         case DWARFEncodings.DW_AT_high_pc: {
+            // An address is the exclusive end PC. Only a constant is a size.
+            if (form === DWARFEncodings.DW_FORM_addr) return value;
             return (
                 debugInformationEntry.attributes[DWARFEncodings.DW_AT_low_pc] +
                 BigInt(readUConstant(form, value))
             );
         }
+        case DWARFEncodings.DW_AT_stmt_list:
+            return Number(readUConstant(form, value));
         case DWARFEncodings.DW_AT_ranges: {
             // DWARF 2/3 encode this as DW_FORM_data4/data8 (a Buffer here),
             // DWARF 4 as DW_FORM_sec_offset (already a number).
