@@ -1,5 +1,5 @@
 const { getBeatSaberVersions } = require("../analyzer");
-const { getCrashes } = require("../storage/storageMongoDB");
+const { getCrashes } = require("../storage/storagePostgres");
 
 /**
  * Temporary array for game versions

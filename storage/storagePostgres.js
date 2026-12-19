@@ -4,23 +4,15 @@ const {
         getBeatsaberVersionFromStacktrace,
         splitStacktrace,
     } = require("../analyzer"),
-    mongoose = require("mongoose"),
+    { ensureSchema } = require("./postgres"),
     Crash = require("../dbmodels/crash"),
-    { ensureIndex, search } = require("./elasticsearch");
+    { ensureIndex, indexCrash, search } = require("./elasticsearch");
 
-// autoIndex is off by default on purpose. Mongoose otherwise tries to build
-// every declared index on connect, and on a large crashes collection that is a
-// full collection scan triggered by nothing more than starting the app - it
-// restarts on every deploy, every container restart and every maintenance
-// script run. Create indexes deliberately instead (recompress.js also recreates
-// them on the collection it writes), or set MONGO_AUTO_INDEX=true on a small or
-// empty database where the build is cheap.
-mongoose
-    .connect(process.env.MONGODB_URI, {
-        autoIndex: process.env.MONGO_AUTO_INDEX === "true",
-    })
-    .then(() => console.log("Mongoose connected."))
-    .catch((e) => console.log(e));
+// CREATE ... IF NOT EXISTS, so on an existing database this only checks the
+// catalog and returns - it never rebuilds an index that is already there.
+ensureSchema()
+    .then(() => console.log("PostgreSQL schema ready."))
+    .catch((e) => console.log("PostgreSQL schema setup failed: " + e.message));
 
 // Make sure the crash index exists with our mapping before the first search.
 ensureIndex().catch((e) =>
@@ -47,7 +39,7 @@ const getAvailableID = async (crash) => {
     let id;
     do {
         id = randomID(4);
-    } while (await Crash.findById(id).exec());
+    } while (await Crash.crashExists(id));
     return id;
 };
 
@@ -67,7 +59,7 @@ const getCrashes = async (filter) => {
         version: version === "all",
     };
 
-    // Fix types for mongoose
+    // Fix types from the query string
     if (typeof limit !== "number") {
         limit = parseInt(limit);
     }
@@ -127,7 +119,7 @@ const getCrashes = async (filter) => {
     let searchResult = await search(SearchParams);
     let hits = searchResult.hits.hits;
 
-    // Remove not needed fields from result and map fields from ElasticSearch to MongoDB
+    // Remove not needed fields from result and map fields from ElasticSearch to the API shape
     hits = hits.map((hit) => ({
         userId: hit._source.userId,
         crashId: hit._id,
@@ -138,11 +130,8 @@ const getCrashes = async (filter) => {
     return hits;
 };
 
-const getCrash = async (crashId, includeOriginal = false) => {
-    let statement = Crash.findById(crashId);
-    if (!includeOriginal) statement = statement.select("-original");
-    return statement.exec();
-};
+const getCrash = (crashId, includeOriginal = false) =>
+    Crash.findCrashById(crashId, { includeOriginal });
 
 const storeCrash = async (crashId, crash) => {
     // Get game version from the crash
@@ -185,33 +174,94 @@ const storeCrash = async (crashId, crash) => {
                 typeof mod.version === "string" &&
                 mod.version.length >= 0
             ) {
-                mods.push(mod);
+                // Only the two declared fields, as the mongoose sub-schema kept.
+                mods.push({ name: mod.name, version: mod.version });
             }
         });
     }
     if (mods.length === 0) mods = undefined;
-    new Crash({
+    const document = {
         crashId: crashId,
-        libIl2CppBuildID: crash.libIl2CppBuildID,
-        userId: crash.userId,
-        original: crash.stacktrace,
+        libIl2CppBuildID: asText(crash.libIl2CppBuildID, "libIl2CppBuildID"),
+        userId: asText(crash.userId, "userId"),
+        original: asText(crash.stacktrace, "stacktrace"),
         stacktrace: analyzedStacktrace,
-        log: crash.log,
+        log: asText(crash.log, "log"),
         mods: mods,
         gameVersion: gameVersion,
-        uploadDate: Date.now(),
+        uploadDate: new Date(),
         header: splitStack.header,
         backtrace: splitStack.backtrace,
         // Don't save the stack and registers for now
         // stack: splitStack.stack,
         // registers: splitStack.registers,
-    }).save();
+    };
+    await Crash.insertCrash(document);
+
+    // Indexing failures must not fail the upload itself - PostgreSQL stays the
+    // source of truth and the index can be rebuilt with `npm run recreateIndex`.
+    indexCrash(document).catch((e) =>
+        console.error(
+            "Failed to index crash " + crashId + " in ElasticSearch: " + e.message
+        )
+    );
 };
 
+/** Values asText accepts: absent, or a primitive that converts to text. */
+const isTextLike = (value) =>
+    value === undefined ||
+    value === null ||
+    ["string", "number", "boolean"].includes(typeof value);
+
+/**
+ * Coerces an upload field to text the way mongoose's String cast did: numbers
+ * and booleans become strings. validateUpload has already rejected anything
+ * else, so the throw only guards against a caller that skipped validation.
+ */
+const asText = (value, field) => {
+    if (value === undefined || value === null) return undefined;
+    if (typeof value === "string") return value;
+    if (isTextLike(value)) return String(value);
+    throw new TypeError(`Field "${field}" must be a string`);
+};
+
+/**
+ * Checks the field types of an upload before it is accepted. storeCrash runs
+ * after the client already has its crash id, so anything it would fail on has
+ * to be caught here - otherwise the client gets an id for a crash that is
+ * never stored.
+ *
+ * @returns {string|undefined} an error message, or undefined if the upload is valid
+ */
+const validateUpload = (crash) => {
+    if (typeof crash.userId !== "string") return "userId must be a string!";
+    if (typeof crash.stacktrace !== "string")
+        return "stacktrace must be a string!";
+    for (const field of ["log", "libIl2CppBuildID", "gameVersion"]) {
+        if (!isTextLike(crash[field])) return field + " must be a string!";
+    }
+    if (crash.mods !== undefined && crash.mods !== null) {
+        if (
+            !Array.isArray(crash.mods) ||
+            crash.mods.some((mod) => mod === null || typeof mod !== "object")
+        ) {
+            return "mods must be an array of objects!";
+        }
+    }
+    return undefined;
+};
+
+/** Validate the upload with validateUpload first. */
 const uploadCrashNoWait = async (crash) => {
     const crashId = await getAvailableID();
-    storeCrash(crashId, crash);
+    // The upload has already been answered when this runs, so a failure here
+    // can only be logged. It must be caught: an unhandled rejection terminates
+    // the node process.
+    storeCrash(crashId, crash).catch((e) => {
+        console.error("Failed to store crash " + crashId + "!");
+        console.error(e);
+    });
     return crashId;
 };
 
-module.exports = { getCrashes, getCrash, uploadCrashNoWait };
+module.exports = { getCrashes, getCrash, uploadCrashNoWait, validateUpload };

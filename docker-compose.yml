@@ -34,19 +34,37 @@ services:
       retries: 30
       start_period: 60s
 
-  mongodb:
-    # Pin to the major you already run - MongoDB refuses to start on a data
-    # directory written by a newer release. Check with db.version().
-    image: mongo:${MONGO_VERSION:-8}
-    # zstd instead of the snappy default. Measured on real crash data at 17.8x
-    # compression versus snappy's 4.9x - roughly 3.6x less disk. Applies to
-    # collections created from now on; use scripts/recompress.js for existing
-    # ones.
-    command: ["--wiredTigerCollectionBlockCompressor", "zstd"]
+  postgres:
+    # Pin to the major you run - a data directory written by one major release
+    # cannot be opened by another without pg_upgrade. Check with SELECT version().
+    # From 18 on, the image keeps its data under /var/lib/postgresql/<major>/,
+    # which is why the volume mounts the parent directory.
+    image: postgres:${POSTGRES_VERSION:-18}
     restart: unless-stopped
     environment:
-      - MONGO_INITDB_ROOT_USERNAME=${MONGO_USER:?set MONGO_USER in .env}
-      - MONGO_INITDB_ROOT_PASSWORD=${MONGO_PASSWORD:?set MONGO_PASSWORD in .env}
+      - POSTGRES_USER=${POSTGRES_USER:?set POSTGRES_USER in .env}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      - POSTGRES_DB=${POSTGRES_DB:-analyzer}
+    volumes:
+      - ${POSTGRES_DATA_PATH:-./postgres-data}:/var/lib/postgresql
+    ports:
+      - 127.0.0.1:${POSTGRES_PORT:-5432}:5432
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  # Only needed once, as the source for scripts/migrateFromMongo.js. Not started
+  # by a plain `docker compose up`; see "Migrating from MongoDB" in README.md.
+  mongodb:
+    profiles: ["migrate"]
+    # Must match the major that wrote MONGO_DATA_PATH (check: db.version()).
+    image: mongo:${MONGO_VERSION:-8}
+    environment:
+      - MONGO_INITDB_ROOT_USERNAME=${MONGO_USER:-}
+      - MONGO_INITDB_ROOT_PASSWORD=${MONGO_PASSWORD:-}
     volumes:
       - ${MONGO_DATA_PATH:-./db}:/data/db
     ports:
@@ -67,12 +85,14 @@ services:
     init: true
     restart: unless-stopped
     depends_on:
-      mongodb:
+      postgres:
         condition: service_healthy
       elasticsearch:
         condition: service_healthy
     environment:
-      - MONGODB_URI=mongodb://${MONGO_USER}:${MONGO_PASSWORD}@mongodb:27017/${MONGO_DB:-analyzer}?ssl=false&authSource=admin
+      - POSTGRES_URI=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-analyzer}
+      # Only read by scripts/migrateFromMongo.js.
+      - MONGODB_URI=mongodb://${MONGO_USER:-}:${MONGO_PASSWORD:-}@mongodb:27017/${MONGO_DB:-analyzer}?ssl=false&authSource=admin
       - ELASTICSEARCH_URI=http://elasticsearch:9200
       - PORT=5000
     volumes:

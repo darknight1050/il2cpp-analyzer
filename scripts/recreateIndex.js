@@ -3,8 +3,8 @@ require("dotenv").config({
   quiet: true,
 });
 
-const crash = require("../dbmodels/crash");
-const mongoose = require("mongoose");
+const { findCrashesAfter, INDEX_COLUMNS } = require("../dbmodels/crash");
+const { close: closeDb } = require("../storage/postgres");
 const { withRetry } = require("./retry");
 const { isInterrupted } = require("./interrupt");
 const {
@@ -16,9 +16,9 @@ const {
 
 const BATCH_SIZE = 500;
 
-// Script to rebuild the ElasticSearch index from MongoDB, which is the source
-// of truth. Drops the index first so it comes back with the current mapping -
-// this is also the migration path when the mapping changes.
+// Script to rebuild the ElasticSearch index from PostgreSQL, which is the
+// source of truth. Drops the index first so it comes back with the current
+// mapping - this is also the migration path when the mapping changes.
 //
 //   node scripts/recreateIndex.js              rebuild from scratch
 //   node scripts/recreateIndex.js --resume ID  continue after ID, keeping the
@@ -28,7 +28,6 @@ async function recreateIndex() {
   const resumeArg = process.argv.indexOf("--resume");
   const resumeFrom = resumeArg === -1 ? null : process.argv[resumeArg + 1];
 
-  await mongoose.connect(process.env.MONGODB_URI);
   try {
     if (resumeFrom) {
       console.log(`Resuming after ${resumeFrom}; keeping the existing index.`);
@@ -36,23 +35,21 @@ async function recreateIndex() {
       await recreateEsIndex();
     }
 
-    // Paginate on _id rather than holding a cursor open. Indexing a batch
-    // can take minutes, and MongoDB reaps cursors that sit idle for longer
-    // than cursorTimeoutMillis (10 minutes by default), which used to kill
-    // long rebuilds with "cursor id ... not found". Each page is its own
-    // short query, so nothing is left open across the ElasticSearch work.
+    // Keyset pagination on crash_id: each page is its own short query, so
+    // nothing is held open while a batch is indexed. Only the columns that go
+    // into ElasticSearch are read - the raw traces are most of the data and
+    // are never indexed.
     let lastId = resumeFrom;
     let indexed = 0;
     const failed = [];
 
     for (;;) {
-      const filter = lastId == null ? {} : { _id: { $gt: lastId } };
-      const batch = await withRetry("fetching batch from MongoDB", () =>
-        crash.find(filter).sort({ _id: 1 }).limit(BATCH_SIZE).exec(),
+      const batch = await withRetry("fetching batch from PostgreSQL", () =>
+        findCrashesAfter(lastId, BATCH_SIZE, { columns: INDEX_COLUMNS }),
       );
       if (batch.length === 0) break;
 
-      lastId = batch[batch.length - 1]._id;
+      lastId = batch[batch.length - 1].crashId;
       const result = await withRetry("indexing batch into ElasticSearch", () =>
         bulkIndexCrashes(batch),
       );
@@ -75,7 +72,7 @@ Stopped after ${indexed} documents. Resume with:
     await refresh();
     console.log(`Done. Indexed ${indexed} documents.`);
     if (failed.length > 0) {
-      // Report rather than fail silently: these crashes stay in MongoDB
+      // Report rather than fail silently: these crashes stay in PostgreSQL
       // but will not turn up in search until the cause is fixed.
       console.error(`${failed.length} document(s) could not be indexed:`);
       for (const f of failed.slice(0, 20)) {
@@ -87,7 +84,7 @@ Stopped after ${indexed} documents. Resume with:
       process.exitCode = 1;
     }
   } finally {
-    await mongoose.disconnect();
+    await closeDb();
     await close();
   }
 }

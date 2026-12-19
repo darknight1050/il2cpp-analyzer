@@ -7,9 +7,10 @@ const _ = require("lodash"),
     } = require("../analyzer"),
     {
         uploadCrashNoWait,
+        validateUpload,
         getCrashes,
         getCrash,
-    } = require("../storage/storageMongoDB"),
+    } = require("../storage/storagePostgres"),
     { readELF } = require("../elf/elfparser"),
     axios = require("axios"),
     express = require("express");
@@ -137,7 +138,7 @@ module.exports = (app) => {
                 data = "No userId!";
             } else if (_.isEmpty(req.body.stacktrace)) {
                 data = "No stacktrace!";
-            } else {
+            } else if ((data = validateUpload(req.body)) === undefined) {
                 code = 200;
                 data = await uploadCrashNoWait(req.body);
             }

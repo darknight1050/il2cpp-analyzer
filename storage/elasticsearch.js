@@ -1,11 +1,11 @@
 const { Client } = require("@elastic/elasticsearch");
 
-// mongoosastic used to derive this index name from the collection name.
+// The index name mongoosastic derived from the old MongoDB collection name.
 const INDEX = "crashes";
 
 // The mapping the crash schema used to declare through mongoosastic's es_*
 // options. Only these fields are mirrored into ElasticSearch - the bulky ones
-// (original, stacktrace) live in MongoDB only, which is the source of truth.
+// (original, stacktrace) live in PostgreSQL only, which is the source of truth.
 //
 // userId / mods keep a text + .keyword pair so that both the query_string
 // search over "mods.*" and the `term` filter on the lowercased userId keep
@@ -105,7 +105,7 @@ const recreateIndex = async () => {
 const indexCrash = (crash) =>
     getClient().index({
         index: INDEX,
-        id: String(crash._id),
+        id: String(crash.crashId),
         document: toDocument(crash),
     });
 
@@ -152,7 +152,7 @@ const bulkIndexCrashes = async (crashes) => {
     };
 
     for (const crash of crashes) {
-        const action = { index: { _index: INDEX, _id: String(crash._id) } };
+        const action = { index: { _index: INDEX, _id: String(crash.crashId) } };
         const document = toDocument(crash);
         const size = Buffer.byteLength(JSON.stringify(document)) + 100;
 
