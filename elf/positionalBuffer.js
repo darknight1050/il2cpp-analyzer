@@ -24,6 +24,12 @@ class PositionalBuffer {
     }
 
     copy(startPosition = 0) {
+        if (typeof startPosition === "bigint")
+            startPosition = Number(startPosition);
+        if (!Number.isSafeInteger(startPosition) || startPosition < 0)
+            throw new TypeError(
+                `Invalid PositionalBuffer offset: ${startPosition}`
+            );
         return new PositionalBuffer(this._buffer, startPosition);
     }
 
