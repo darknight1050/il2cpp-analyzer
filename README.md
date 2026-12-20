@@ -96,9 +96,20 @@ Useful commands for deploying the project to a server.
 
 ### Database
 
-Crashes are stored in PostgreSQL, in a single `crashes` table. The app creates
-the table and its indexes on startup if they are missing. Elasticsearch holds a
+Crashes are stored in PostgreSQL, in a single `crashes` table. The app uses
+[Knex](https://knexjs.org) to access the database. Elasticsearch holds a
 searchable copy of part of each crash; PostgreSQL is the source of truth.
+
+The schema is defined by the Knex migrations in `migrations/`. The app applies
+pending migrations on startup. To apply them by hand, or to see their status:
+
+```bash
+docker compose run --rm app npx knex migrate:latest
+docker compose run --rm app npx knex migrate:status
+```
+
+To change the schema, add a new migration with `npx knex migrate:make <name>`.
+Do not edit a migration that a deployment has already applied.
 
 Open a SQL shell:
 

@@ -4,15 +4,20 @@ const {
         getBeatsaberVersionFromStacktrace,
         splitStacktrace,
     } = require("../analyzer"),
-    { ensureSchema } = require("./postgres"),
+    { migrateLatest } = require("./postgres"),
     Crash = require("../dbmodels/crash"),
     { ensureIndex, indexCrash, search } = require("./elasticsearch");
 
-// CREATE ... IF NOT EXISTS, so on an existing database this only checks the
-// catalog and returns - it never rebuilds an index that is already there.
-ensureSchema()
-    .then(() => console.log("PostgreSQL schema ready."))
-    .catch((e) => console.log("PostgreSQL schema setup failed: " + e.message));
+// Applies pending migrations from migrations/. On an up to date database this
+// only reads the knex_migrations table.
+migrateLatest()
+    .then((applied) =>
+        console.log(
+            "PostgreSQL schema ready." +
+                (applied.length > 0 ? " Applied: " + applied.join(", ") : "")
+        )
+    )
+    .catch((e) => console.log("PostgreSQL migration failed: " + e.message));
 
 // Make sure the crash index exists with our mapping before the first search.
 ensureIndex().catch((e) =>

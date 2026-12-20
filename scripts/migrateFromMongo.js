@@ -5,7 +5,7 @@ require("dotenv").config({
 
 const { MongoClient } = require("mongodb");
 const { insertCrashes, countCrashes } = require("../dbmodels/crash");
-const { ensureSchema, close: closeDb } = require("../storage/postgres");
+const { migrateLatest, close: closeDb } = require("../storage/postgres");
 const { withRetry, isTransient } = require("./retry");
 const { isInterrupted } = require("./interrupt");
 
@@ -73,6 +73,14 @@ const documentToCrash = (doc) => {
   };
 };
 
+// Knex puts the failed SQL statement in front of the PostgreSQL message
+// ("insert into ... - null value in column ..."). Only the message is useful
+// in the report.
+const databaseMessage = (err) => {
+  const separator = err.message.indexOf(" - ");
+  return separator === -1 ? err.message : err.message.slice(separator + 3);
+};
+
 /**
  * Inserts a batch in one statement. If PostgreSQL rejects it - one bad row
  * fails the whole statement - falls back to row by row so the rest of the batch
@@ -94,7 +102,7 @@ const insertBatch = async (crashes, failed) => {
       );
     } catch (err) {
       if (isTransient(err)) throw err;
-      failed.push({ id: crash.crashId, error: err.message });
+      failed.push({ id: crash.crashId, error: databaseMessage(err) });
     }
   }
   return inserted;
@@ -109,7 +117,7 @@ async function migrate() {
   try {
     await mongo.connect();
     const source = mongo.db().collection("crashes");
-    await ensureSchema();
+    await migrateLatest();
 
     const total = await source.estimatedDocumentCount();
     if (resumeFrom) console.log(`Resuming after ${resumeFrom}.`);

@@ -1,4 +1,4 @@
-const { query } = require("../storage/postgres");
+const { getDb } = require("../storage/postgres");
 
 // Data access for the crashes table. Crashes are passed around as plain
 // camelCase objects - the same shape the API has always returned:
@@ -6,7 +6,9 @@ const { query } = require("../storage/postgres");
 //   { crashId, userId, libIl2CppBuildID, original, uploadDate, stacktrace,
 //     log, gameVersion, mods: [{ name, version }], backtrace, header }
 
-/** camelCase property -> column. Order matches the INSERT column list. */
+const TABLE = "crashes";
+
+/** camelCase property -> column. */
 const COLUMNS = {
     crashId: "crash_id",
     userId: "user_id",
@@ -21,11 +23,19 @@ const COLUMNS = {
     header: "header",
 };
 const JSON_COLUMNS = new Set(["mods"]);
-const COLUMN_LIST = [...Object.values(COLUMNS), "extra"];
+const ALL_COLUMNS = [...Object.values(COLUMNS), "extra"];
 
 /** The columns ElasticSearch needs - everything but the bulky raw traces. */
-const INDEX_COLUMNS =
-    "crash_id, user_id, upload_date, log, game_version, mods, backtrace, header";
+const INDEX_COLUMNS = [
+    "crash_id",
+    "user_id",
+    "upload_date",
+    "log",
+    "game_version",
+    "mods",
+    "backtrace",
+    "header",
+];
 
 // PostgreSQL text and jsonb cannot hold U+0000, while MongoDB strings and
 // uploaded logs can. Inserting one fails the whole statement with "invalid
@@ -43,29 +53,33 @@ const stripNul = (value) => {
     return value;
 };
 
-// node-postgres sends a JS array as a PostgreSQL array literal, not as JSON,
-// so jsonb values are serialized explicitly.
-const toJsonParam = (value) =>
+// The pg driver sends a JS array as a PostgreSQL array literal, not as JSON,
+// and knex passes values straight through to it - so jsonb values are
+// serialized explicitly.
+const toJson = (value) =>
     value === undefined || value === null
         ? null
         : JSON.stringify(stripNul(value));
 
-const toParams = (crash) => {
-    const params = [];
+/** API shape -> row object for knex. */
+const toRow = (crash) => {
+    const row = {};
     for (const [key, column] of Object.entries(COLUMNS)) {
         const value = crash[key];
-        if (JSON_COLUMNS.has(column)) params.push(toJsonParam(value));
-        else params.push(value === undefined ? null : stripNul(value));
+        row[column] = JSON_COLUMNS.has(column)
+            ? toJson(value)
+            : value === undefined
+              ? null
+              : stripNul(value);
     }
-    const extra =
+    row.extra =
         crash.extra && Object.keys(crash.extra).length > 0
-            ? crash.extra
+            ? toJson(crash.extra)
             : null;
-    params.push(toJsonParam(extra));
-    return params;
+    return row;
 };
 
-/** Turns a row back into the API shape. Null columns are left out. */
+/** Row -> API shape. Null columns are left out. */
 const rowToCrash = (row) => {
     const crash = { ...(row.extra || {}) };
     for (const [key, column] of Object.entries(COLUMNS)) {
@@ -75,12 +89,6 @@ const rowToCrash = (row) => {
     return crash;
 };
 
-const placeholders = (rowIndex, width) =>
-    "(" +
-    Array.from({ length: width }, (_, i) => "$" + (rowIndex * width + i + 1))
-        .join(", ") +
-    ")";
-
 /**
  * Inserts crashes in one statement. Rows whose crash_id already exists are
  * skipped, so re-running an interrupted import is safe.
@@ -89,42 +97,31 @@ const placeholders = (rowIndex, width) =>
  */
 const insertCrashes = async (crashes) => {
     if (crashes.length === 0) return 0;
-    const width = COLUMN_LIST.length;
-    const values = crashes.map((_, i) => placeholders(i, width)).join(", ");
-    const result = await query(
-        `INSERT INTO crashes (${COLUMN_LIST.join(", ")}) VALUES ${values}
-         ON CONFLICT (crash_id) DO NOTHING`,
-        crashes.flatMap(toParams)
-    );
-    return result.rowCount;
+    const inserted = await getDb()(TABLE)
+        .insert(crashes.map(toRow))
+        .onConflict("crash_id")
+        .ignore()
+        .returning("crash_id");
+    return inserted.length;
 };
 
 /** Inserts one crash. Throws (code 23505) if the id is already taken. */
-const insertCrash = (crash) =>
-    query(
-        `INSERT INTO crashes (${COLUMN_LIST.join(", ")})
-         VALUES ${placeholders(0, COLUMN_LIST.length)}`,
-        toParams(crash)
-    );
+const insertCrash = (crash) => getDb()(TABLE).insert(toRow(crash));
 
 const findCrashById = async (crashId, { includeOriginal = false } = {}) => {
     const columns = includeOriginal
-        ? COLUMN_LIST.join(", ")
-        : COLUMN_LIST.filter((c) => c !== "original").join(", ");
-    const { rows } = await query(
-        `SELECT ${columns} FROM crashes WHERE crash_id = $1`,
-        [String(crashId)]
-    );
-    return rows.length > 0 ? rowToCrash(rows[0]) : null;
+        ? ALL_COLUMNS
+        : ALL_COLUMNS.filter((c) => c !== "original");
+    const row = await getDb()(TABLE)
+        .select(columns)
+        .where("crash_id", String(crashId))
+        .first();
+    return row ? rowToCrash(row) : null;
 };
 
-const crashExists = async (crashId) => {
-    const { rowCount } = await query(
-        "SELECT 1 FROM crashes WHERE crash_id = $1",
-        [crashId]
-    );
-    return rowCount > 0;
-};
+const crashExists = async (crashId) =>
+    (await getDb()(TABLE).select(1).where("crash_id", crashId).first()) !==
+    undefined;
 
 /**
  * One page of crashes ordered by id, for keyset pagination. Each page is a
@@ -134,60 +131,57 @@ const crashExists = async (crashId) => {
  * @param {string|null} afterId exclusive lower bound, null to start
  * @param {number} limit
  * @param {object} [options]
- * @param {string} [options.columns] SELECT list, defaults to every column
- * @param {string} [options.where] extra SQL condition, no parameters
+ * @param {string[]} [options.columns] columns to read, defaults to all
+ * @param {(query: import("knex").Knex.QueryBuilder) => void} [options.where]
+ *   adds extra conditions to the query
  */
 const findCrashesAfter = async (
     afterId,
     limit,
-    { columns = COLUMN_LIST.join(", "), where = "TRUE" } = {}
+    { columns = ALL_COLUMNS, where } = {}
 ) => {
-    const { rows } = await query(
-        `SELECT ${columns} FROM crashes
-         WHERE (${where}) AND ($1::text IS NULL OR crash_id > $1)
-         ORDER BY crash_id
-         LIMIT $2`,
-        [afterId, limit]
-    );
+    const query = getDb()(TABLE).select(columns);
+    // Wrapped in a group, so an orWhere inside cannot escape the id bound.
+    if (where) query.where(where);
+    if (afterId != null) query.where("crash_id", ">", afterId);
+    const rows = await query.orderBy("crash_id").limit(limit);
     return rows.map(rowToCrash);
 };
 
 /** Updates the game version and the split stacktrace fields of one crash. */
 const updateAnalysis = (crash) =>
-    query(
-        `UPDATE crashes SET game_version = $2, header = $3, backtrace = $4
-         WHERE crash_id = $1`,
-        [
-            crash.crashId,
-            stripNul(crash.gameVersion ?? null),
-            stripNul(crash.header ?? null),
-            stripNul(crash.backtrace ?? null),
-        ]
-    );
+    getDb()(TABLE)
+        .where("crash_id", crash.crashId)
+        .update({
+            game_version: stripNul(crash.gameVersion ?? null),
+            header: stripNul(crash.header ?? null),
+            backtrace: stripNul(crash.backtrace ?? null),
+        });
 
 /**
- * Deletes up to `limit` crashes uploaded before `cutoff`, oldest first.
+ * Deletes up to `limit` crashes uploaded before `cutoff`, oldest first. One
+ * statement selects and deletes, so nothing can change in between.
  *
  * @returns {Promise<{crashId: string, uploadDate: Date}[]>}
  */
 const deleteCrashesBefore = async (cutoff, limit) => {
-    const { rows } = await query(
-        `DELETE FROM crashes WHERE crash_id IN (
-             SELECT crash_id FROM crashes
-             WHERE upload_date < $1
-             ORDER BY upload_date, crash_id
-             LIMIT $2)
-         RETURNING crash_id, upload_date`,
-        [cutoff, limit]
-    );
-    return rows
-        .map(rowToCrash)
-        .sort((a, b) => a.uploadDate - b.uploadDate);
+    const db = getDb();
+    const oldest = db(TABLE)
+        .select("crash_id")
+        .where("upload_date", "<", cutoff)
+        .orderBy(["upload_date", "crash_id"])
+        .limit(limit);
+    const rows = await db(TABLE)
+        .whereIn("crash_id", oldest)
+        .del()
+        .returning(["crash_id", "upload_date"]);
+    return rows.map(rowToCrash).sort((a, b) => a.uploadDate - b.uploadDate);
 };
 
 const countCrashes = async () => {
-    const { rows } = await query("SELECT count(*)::bigint AS n FROM crashes");
-    return Number(rows[0].n);
+    const { n } = await getDb()(TABLE).count({ n: "*" }).first();
+    // count() is a bigint, which pg returns as a string.
+    return Number(n);
 };
 
 module.exports = {

@@ -3,7 +3,7 @@ require("dotenv").config({
   quiet: true,
 });
 
-const { query, close } = require("../storage/postgres");
+const { getDb, close } = require("../storage/postgres");
 // VACUUM runs as one long server side command, so it cannot be stopped part
 // way - this at least makes Ctrl+C acknowledge rather than appear to hang.
 require("./interrupt");
@@ -20,13 +20,20 @@ require("./interrupt");
 //                                   done - and needs free disk for a full copy.
 async function compact() {
   const full = process.argv.includes("--full");
-  const sizeQuery =
-    "SELECT pg_size_pretty(pg_total_relation_size('crashes')) AS size";
+  // VACUUM has no knex builder equivalent, so these are raw statements.
+  const size = async () =>
+    (
+      await getDb().raw(
+        "SELECT pg_size_pretty(pg_total_relation_size('crashes')) AS size",
+      )
+    ).rows[0].size;
   try {
-    const before = (await query(sizeQuery)).rows[0].size;
+    const before = await size();
     console.log(`crashes before: ${before}`);
-    await query(full ? "VACUUM (FULL, ANALYZE) crashes" : "VACUUM (ANALYZE) crashes");
-    const after = (await query(sizeQuery)).rows[0].size;
+    await getDb().raw(
+      full ? "VACUUM (FULL, ANALYZE) crashes" : "VACUUM (ANALYZE) crashes",
+    );
+    const after = await size();
     console.log(`crashes after:  ${after}`);
   } finally {
     await close();

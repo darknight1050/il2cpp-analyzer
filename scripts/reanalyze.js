@@ -23,7 +23,8 @@ async function analyze() {
     // Keyset pagination on crash_id, so no query stays open while a page is
     // analysed.
     const BATCH_SIZE = 200;
-    const where = "game_version IS NULL OR header IS NULL";
+    const where = (query) =>
+      query.whereNull("game_version").orWhereNull("header");
 
     let lastId = null;
     let count = 0;
