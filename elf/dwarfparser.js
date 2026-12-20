@@ -563,7 +563,13 @@ const readDWARFAttribute = (
             );
         }
         case DWARFEncodings.DW_AT_ranges: {
-            return readDWARFRanges(buffer, sections, value);
+            // DWARF 2/3 encode this as DW_FORM_data4/data8 (a Buffer here),
+            // DWARF 4 as DW_FORM_sec_offset (already a number).
+            return readDWARFRanges(
+                buffer,
+                sections,
+                Number(readUConstant(form, value))
+            );
         }
         case DWARFEncodings.DW_AT_decl_column:
         case DWARFEncodings.DW_AT_call_column:
