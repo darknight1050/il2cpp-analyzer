@@ -100,16 +100,22 @@ Crashes are stored in PostgreSQL, in a single `crashes` table. The app uses
 [Knex](https://knexjs.org) to access the database. Elasticsearch holds a
 searchable copy of part of each crash; PostgreSQL is the source of truth.
 
-The schema is defined by the Knex migrations in `migrations/`. The app applies
-pending migrations on startup. To apply them by hand, or to see their status:
+The schema is defined by the Knex migrations in `src/migrations/`. The app
+applies pending migrations on startup. To apply them by hand, or to see their
+status:
 
 ```bash
-docker compose run --rm app npx knex migrate:latest
-docker compose run --rm app npx knex migrate:status
+docker compose run --rm app yarn migrate
+docker compose run --rm app npx knex --knexfile dist/knexfile.js migrate:status
 ```
 
-To change the schema, add a new migration with `npx knex migrate:make <name>`.
-Do not edit a migration that a deployment has already applied.
+To change the schema, add a new file to `src/migrations/`. Start the name with
+a timestamp (`YYYYMMDDHHMMSS_`) so that it sorts after the existing ones, and
+export `up` and `down`. Do not edit a migration that a deployment has already
+applied.
+
+Knex records each migration as `<name>.js`, also when it runs from the `.ts`
+source. Thus, the build and `yarn dev` can use the same database.
 
 Open a SQL shell:
 
@@ -135,7 +141,7 @@ Earlier versions stored crashes in MongoDB. To copy them into PostgreSQL:
 3. Start PostgreSQL and the old MongoDB:
    `docker compose --profile migrate up -d postgres mongodb`
 4. Copy the crashes:
-   `docker compose run --rm --no-deps app node scripts/migrateFromMongo.js`
+   `docker compose run --rm --no-deps app yarn migrateFromMongo`
 5. Start the stack: `docker compose up -d`
 
 The copy only reads from MongoDB. You can stop it with Ctrl+C and continue it
@@ -151,13 +157,29 @@ When you no longer need the old data, stop MongoDB with
 
 ### Maintenance scripts
 
-Run these in the app container, for example
-`docker compose run --rm app node scripts/deleteOld.js`.
+The scripts are in `src/scripts/`. Run them in the app container with `yarn`,
+for example `docker compose run --rm app yarn deleteOld`.
 
 | Script | What it does |
 | --- | --- |
-| `scripts/reanalyze.js` | Fills in the game version and the split stacktrace for crashes that do not have them. |
-| `scripts/recreateIndex.js` | Rebuilds the Elasticsearch index from PostgreSQL. `--resume <id>` continues a stopped run. |
-| `scripts/deleteOld.js` | Deletes crashes older than 150 days from PostgreSQL and Elasticsearch. |
-| `scripts/compact.js` | Runs `VACUUM` on the crashes table. `--full` also returns the space to the operating system, but blocks the table while it runs. |
-| `scripts/migrateFromMongo.js` | Copies crashes from MongoDB into PostgreSQL. See above. |
+| `reanalyze` | Fills in the game version and the split stacktrace for crashes that do not have them. |
+| `recreateIndex` | Rebuilds the Elasticsearch index from PostgreSQL. `--resume <id>` continues a stopped run. |
+| `deleteOld` | Deletes crashes older than 150 days from PostgreSQL and Elasticsearch. |
+| `compact` | Runs `VACUUM` on the crashes table. `--full` also returns the space to the operating system, but blocks the table while it runs. |
+| `migrateFromMongo` | Copies crashes from MongoDB into PostgreSQL. See above. |
+
+## Development
+
+The code is TypeScript in `src/`. The build compiles it to `dist/`.
+
+| Command | What it does |
+| --- | --- |
+| `yarn dev` | Runs the app from `src/` and restarts it when a file changes. |
+| `yarn build` | Compiles `src/` to `dist/`. |
+| `yarn start` | Runs the app from `dist/`. |
+| `yarn typecheck` | Type checks `src/` and `test/`. |
+| `yarn test` | Runs the Jest tests. |
+
+In development, run a script from the source with `yarn tsx src/scripts/<name>.ts`.
+The Docker image runs `yarn build` in a build stage, so a type error fails the
+image build.

@@ -139,3 +139,4 @@ mongo-volume/
 /elasticsearch-data/
 /db/
 /postgres-data/
+/dist/

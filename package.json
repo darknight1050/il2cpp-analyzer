@@ -2,22 +2,23 @@
   "name": "il2cppanalyzer",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "dist/index.js",
   "engines": {
     "node": ">=20.19.0"
   },
   "scripts": {
-    "start": "node index.js",
-    "dev": "nodemon index.js",
-    "dbindex": "node dbindex.js",
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "dev": "tsx watch src/index.ts",
     "test": "jest",
     "testwatch": "jest --watch",
-    "reanalyze": "node scripts/reanalyze.js",
-    "recreateIndex": "node scripts/recreateIndex.js",
-    "compact": "node scripts/compact.js",
-    "deleteOld": "node scripts/deleteOld.js",
-    "migrateFromMongo": "node scripts/migrateFromMongo.js",
-    "migrate": "knex migrate:latest"
+    "reanalyze": "node dist/scripts/reanalyze.js",
+    "recreateIndex": "node dist/scripts/recreateIndex.js",
+    "compact": "node dist/scripts/compact.js",
+    "deleteOld": "node dist/scripts/deleteOld.js",
+    "migrateFromMongo": "node dist/scripts/migrateFromMongo.js",
+    "migrate": "knex --knexfile dist/knexfile.js migrate:latest"
   },
   "keywords": [],
   "author": "darknight1050",
@@ -40,8 +41,17 @@
     "structron": "^0.4.3"
   },
   "devDependencies": {
+    "@swc/core": "^1.16.31",
+    "@swc/jest": "^0.2.39",
+    "@types/bn.js": "^5.2.0",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/express-fileupload": "^1.5.1",
     "@types/jest": "^30.0.0",
+    "@types/lodash": "^4.17.28",
+    "@types/node": "^22",
     "jest": "^30.5.1",
-    "nodemon": "^3.1.14"
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
   }
 }

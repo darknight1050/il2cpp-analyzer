@@ -137,3 +137,4 @@ docker/mongo-volume/
 .git/
 ./db
 postgres-data/
+dist/

@@ -56,7 +56,7 @@ services:
       retries: 30
       start_period: 30s
 
-  # Only needed once, as the source for scripts/migrateFromMongo.js. Not started
+  # Only needed once, as the source for the migrateFromMongo script. Not started
   # by a plain `docker compose up`; see "Migrating from MongoDB" in README.md.
   mongodb:
     profiles: ["migrate"]
@@ -91,7 +91,7 @@ services:
         condition: service_healthy
     environment:
       - POSTGRES_URI=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-analyzer}
-      # Only read by scripts/migrateFromMongo.js.
+      # Only read by the migrateFromMongo script.
       - MONGODB_URI=mongodb://${MONGO_USER:-}:${MONGO_PASSWORD:-}@mongodb:27017/${MONGO_DB:-analyzer}?ssl=false&authSource=admin
       - ELASTICSEARCH_URI=http://elasticsearch:9200
       - PORT=5000
