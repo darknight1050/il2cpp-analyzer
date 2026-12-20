@@ -94,29 +94,70 @@ Backtrace example:
 
 Useful commands for deploying the project to a server.
 
-### Importing the database from file
+### Database
 
-To import the database from a file, use the following command in container `db` (to run bash in it run `docker-compose exec db bash` when the database is running), put the database in `dbinit` folder and run:
+Crashes are stored in PostgreSQL, in a single `crashes` table. The app uses
+[Knex](https://knexjs.org) to access the database. Elasticsearch holds a
+searchable copy of part of each crash; PostgreSQL is the source of truth.
 
-```bash
-mongoimport --username=root -d analyzer -c crashes --jsonArray --authenticationDatabase admin --file=/docker-entrypoint-initdb.d/<filename>.json
-```
-
-### Reanalyze older crashes
-
-```bash
-yarn reanalyze
-```
-
-### Indexing existing documents in Elasticsearch
+The schema is defined by the Knex migrations in `migrations/`. The app applies
+pending migrations on startup. To apply them by hand, or to see their status:
 
 ```bash
-yarn dbindex
+docker compose run --rm app npx knex migrate:latest
+docker compose run --rm app npx knex migrate:status
 ```
 
-### Import data
-Put the data in `docker/dbinit` folder and run:
-(analyzer.crashes.json is the file with the data)
+To change the schema, add a new migration with `npx knex migrate:make <name>`.
+Do not edit a migration that a deployment has already applied.
+
+Open a SQL shell:
+
 ```bash
-mongoimport --uri "mongodb://root:root@127.0.0.1:27027/analyzer?ssl=false&authSource=admin" --collection crashes --type json --file /docker-entrypoint-initdb.d/analyzer.crashes.json 
+docker compose exec postgres psql -U analyzer analyzer
 ```
+
+Back up and restore:
+
+```bash
+docker compose exec postgres pg_dump -U analyzer -Fc analyzer > analyzer.dump
+docker compose exec -T postgres pg_restore -U analyzer -d analyzer --clean < analyzer.dump
+```
+
+### Migrating from MongoDB
+
+Earlier versions stored crashes in MongoDB. To copy them into PostgreSQL:
+
+1. Add the `POSTGRES_*` settings from `.env.example` to `.env`. Keep the
+   `MONGO_*` settings as they are.
+2. Stop the app, so that no new crashes go to MongoDB during the copy:
+   `docker compose stop app`
+3. Start PostgreSQL and the old MongoDB:
+   `docker compose --profile migrate up -d postgres mongodb`
+4. Copy the crashes:
+   `docker compose run --rm --no-deps app node scripts/migrateFromMongo.js`
+5. Start the stack: `docker compose up -d`
+
+The copy only reads from MongoDB. You can stop it with Ctrl+C and continue it
+with the `--resume <id>` command that it prints. If you run it again, it skips
+crashes that are already in PostgreSQL. At the end it prints the crash count in
+both databases and lists any crashes that it could not copy.
+
+You do not need to rebuild the Elasticsearch index. Crash ids do not change.
+
+When you no longer need the old data, stop MongoDB with
+`docker compose --profile migrate down mongodb`, and then delete
+`MONGO_DATA_PATH`.
+
+### Maintenance scripts
+
+Run these in the app container, for example
+`docker compose run --rm app node scripts/deleteOld.js`.
+
+| Script | What it does |
+| --- | --- |
+| `scripts/reanalyze.js` | Fills in the game version and the split stacktrace for crashes that do not have them. |
+| `scripts/recreateIndex.js` | Rebuilds the Elasticsearch index from PostgreSQL. `--resume <id>` continues a stopped run. |
+| `scripts/deleteOld.js` | Deletes crashes older than 150 days from PostgreSQL and Elasticsearch. |
+| `scripts/compact.js` | Runs `VACUUM` on the crashes table. `--full` also returns the space to the operating system, but blocks the table while it runs. |
+| `scripts/migrateFromMongo.js` | Copies crashes from MongoDB into PostgreSQL. See above. |
