@@ -10,42 +10,59 @@ const Struct = require("structron"),
     PositionalBuffer = require("./positionalBuffer");
 require("./types");
 
-const DWARFDebugLineHeader = new Struct()
-    .addMember(Struct.TYPES.UINT, "unit_length")
-    .addMember(Struct.TYPES.USHORT, "version")
-    .addMember(Struct.TYPES.UINT, "header_length")
-    .addMember(Struct.TYPES.BYTE, "minimum_instruction_length")
-    .addMember(Struct.TYPES.BYTE, "maximum_operations_per_instruction")
-    .addMember(Struct.TYPES.BYTE, "default_is_stmt")
-    .addMember(Struct.TYPES.SBYTE, "line_base")
-    .addMember(Struct.TYPES.BYTE, "line_range")
-    .addMember(Struct.TYPES.BYTE, "opcode_base");
+const readDWARFLineHeader = (buffer) => {
+    const unit_length = buffer.readUInt32();
+    const version = buffer.readUInt16();
+    return {
+        unit_length,
+        version,
+        header_length: buffer.readUInt32(),
+        minimum_instruction_length: buffer.readUInt8(),
+        // Only DWARF 4 and later encode the maximum operation count.
+        maximum_operations_per_instruction: version >= 4 ? buffer.readUInt8() : 1,
+        default_is_stmt: buffer.readUInt8(),
+        line_base: buffer.readInt8(),
+        line_range: buffer.readUInt8(),
+        opcode_base: buffer.readUInt8(),
+    };
+};
 
-const isAddressInDIE = (debugInformationEntry, address) => {
-    const ranges =
+const isAddressInDIE = (compilationUnit, debugInformationEntry, address) => {
+    const rangesOffset =
         debugInformationEntry.attributes[DWARFEncodings.DW_AT_ranges];
-    if (ranges) {
-        for (const range of ranges) {
-            if (address >= range[0] && address <= range[1]) return true;
+    if (rangesOffset !== undefined) {
+        // Read on first use, because the base address of the unit is only known
+        // once all attributes of its top entry are read.
+        if (!debugInformationEntry.ranges)
+            debugInformationEntry.ranges = readDWARFRanges(
+                compilationUnit.buffer,
+                compilationUnit.sections,
+                rangesOffset,
+                compilationUnit.baseAddress
+            );
+        for (const range of debugInformationEntry.ranges) {
+            if (address >= range[0] && address < range[1]) return true;
         }
     }
     const low_pc =
         debugInformationEntry.attributes[DWARFEncodings.DW_AT_low_pc];
     const high_pc =
         debugInformationEntry.attributes[DWARFEncodings.DW_AT_high_pc];
-    if (low_pc && high_pc) {
-        if (address >= low_pc && address <= high_pc) return true;
-    }
-    return false;
+    return (
+        low_pc !== undefined &&
+        high_pc !== undefined &&
+        address >= low_pc &&
+        address < high_pc
+    );
 };
 
-const searchDIE = (debugInformationEntry, address) => {
+const searchDIE = (compilationUnit, debugInformationEntry, address) => {
     if (
-        isAddressInDIE(debugInformationEntry, address) ||
+        isAddressInDIE(compilationUnit, debugInformationEntry, address) ||
         debugInformationEntry.tag == DWARFEncodings.DW_TAG_namespace
     ) {
         for (let child of debugInformationEntry.children) {
-            const result = searchDIE(child, address);
+            const result = searchDIE(compilationUnit, child, address);
             if (result && result.tag != DWARFEncodings.DW_TAG_namespace)
                 return result;
         }
@@ -66,15 +83,22 @@ const searchDWARFLines = (inBuffer, sections, addresses) => {
             cu.topDebugInformationEntry.attributes[
                 DWARFEncodings.DW_AT_stmt_list
             ];
+        // Without a line table there is nothing to resolve addresses to.
+        if (stmt_list === undefined) continue;
         for (const address of Object.assign([], addresses)) {
-            if (isAddressInDIE(cu.topDebugInformationEntry, address)) {
+            if (isAddressInDIE(cu, cu.topDebugInformationEntry, address)) {
                 if (!cu.fullRead) readDWARFInfoCUFull(cu, sections);
                 const lines = readDWARFLineCU(buffer, sections, stmt_list);
                 const searchResult = [];
+                // A row covers the addresses up to the next row. The rows are only
+                // sorted within a sequence, and sequences can be in any order.
                 for (let i = 1; i < lines.matrix.length; i++) {
-                    const register = lines.matrix[i];
-                    if (register.address > address) {
-                        const lastRegister = lines.matrix[i - 1];
+                    const lastRegister = lines.matrix[i - 1];
+                    if (
+                        !lastRegister.end_sequence &&
+                        address >= lastRegister.address &&
+                        address < lines.matrix[i].address
+                    ) {
                         const file = lines.file_names[lastRegister.file - 1];
                         let directory;
                         if (file.dir == 0) {
@@ -93,7 +117,11 @@ const searchDWARFLines = (inBuffer, sections, addresses) => {
                         break;
                     }
                 }
-                const result = searchDIE(cu.topDebugInformationEntry, address);
+                const result = searchDIE(
+                    cu,
+                    cu.topDebugInformationEntry,
+                    address
+                );
                 if (result) {
                     let currentDebugInformationEntry = result;
                     while (currentDebugInformationEntry) {
@@ -143,9 +171,20 @@ const searchDWARFLines = (inBuffer, sections, addresses) => {
     return searchResults;
 };
 
+/** Moves the address of the line registers forward by a number of operations. */
+const advanceAddress = (header, registers, operation_advance) => {
+    const operations = registers.op_index + operation_advance;
+    const max_operations = header.maximum_operations_per_instruction;
+    registers.address += BigInt(
+        header.minimum_instruction_length *
+            Math.floor(operations / max_operations)
+    );
+    registers.op_index = operations % max_operations;
+};
+
 const readDWARFLineCU = (inBuffer, sections, offset) => {
     const buffer = inBuffer.copy(sections[".debug_line"].offset + offset);
-    const header = buffer.readStruct(DWARFDebugLineHeader);
+    const header = readDWARFLineHeader(buffer);
     const standard_opcode_count = header.opcode_base - 1;
     const standard_opcode_lengths = [standard_opcode_count];
     for (let i = 0; i < standard_opcode_count; i++)
@@ -233,19 +272,8 @@ const readDWARFLineCU = (inBuffer, sections, offset) => {
                 }
                 case DWARFEncodings.DW_LNS_advance_pc: {
                     const operation_advance = buffer.readULEB128();
-                    const advanceAddress = BigInt(
-                        Math.floor(
-                            header.minimum_instruction_length *
-                                ((registers.op_index + operation_advance) /
-                                    header.maximum_operations_per_instruction)
-                        )
-                    );
-                    registers.address += advanceAddress;
-                    if (header.maximum_operations_per_instruction != 1)
-                        registers.op_index =
-                            (registers.op_index + operation_advance) %
-                            header.maximum_operations_per_instruction;
-                    //console.log("[" + (opcodeAddress).toString(16) + "] Advance PC by " + advanceAddress + " to " + registers.address.toString(16));
+                    advanceAddress(header, registers, operation_advance);
+                    //console.log("[" + (opcodeAddress).toString(16) + "] Advance PC by " + operation_advance + " operations to " + registers.address.toString(16));
                     break;
                 }
                 case DWARFEncodings.DW_LNS_advance_line: {
@@ -274,21 +302,11 @@ const readDWARFLineCU = (inBuffer, sections, offset) => {
                 }
                 case DWARFEncodings.DW_LNS_const_add_pc: {
                     const adjusted_opcode = 255 - header.opcode_base;
-                    const operation_advance =
-                        adjusted_opcode / header.line_range;
-                    const advanceAddress = BigInt(
-                        Math.floor(
-                            header.minimum_instruction_length *
-                                ((registers.op_index + operation_advance) /
-                                    header.maximum_operations_per_instruction)
-                        )
+                    const operation_advance = Math.floor(
+                        adjusted_opcode / header.line_range
                     );
-                    registers.address += advanceAddress;
-                    if (header.maximum_operations_per_instruction != 1)
-                        registers.op_index =
-                            (registers.op_index + operation_advance) %
-                            header.maximum_operations_per_instruction;
-                    //console.log("[" + (opcodeAddress).toString(16) + "] Advance PC by constant " + advanceAddress + " to " + registers.address.toString(16));
+                    advanceAddress(header, registers, operation_advance);
+                    //console.log("[" + (opcodeAddress).toString(16) + "] Advance PC by constant " + operation_advance + " operations to " + registers.address.toString(16));
                     break;
                 }
                 case DWARFEncodings.DW_LNS_fixed_advance_pc: {
@@ -323,19 +341,10 @@ const readDWARFLineCU = (inBuffer, sections, offset) => {
             }
         } else {
             const adjusted_opcode = opcode - header.opcode_base;
-            const operation_advance = adjusted_opcode / header.line_range;
-            const advanceAddress = BigInt(
-                Math.floor(
-                    header.minimum_instruction_length *
-                        ((registers.op_index + operation_advance) /
-                            header.maximum_operations_per_instruction)
-                )
+            const operation_advance = Math.floor(
+                adjusted_opcode / header.line_range
             );
-            registers.address += advanceAddress;
-            if (header.maximum_operations_per_instruction != 1)
-                registers.op_index =
-                    (registers.op_index + operation_advance) %
-                    header.maximum_operations_per_instruction;
+            advanceAddress(header, registers, operation_advance);
             const advanceLine =
                 header.line_base + (adjusted_opcode % header.line_range);
             registers.line += advanceLine;
@@ -346,7 +355,7 @@ const readDWARFLineCU = (inBuffer, sections, offset) => {
             registers.prologue_end = false;
             registers.epilogue_begin = false;
             registers.discriminator = 0;
-            //console.log("[" + (opcodeAddress).toString(16) + "] Special opcode " + adjusted_opcode + ": advance Address by " + advanceAddress + " to " + registers.address.toString(16) + " and Line by "+ advanceLine  + " to " + registers.line);
+            //console.log("[" + (opcodeAddress).toString(16) + "] Special opcode " + adjusted_opcode + ": advance Address by " + operation_advance + " operations to " + registers.address.toString(16) + " and Line by "+ advanceLine  + " to " + registers.line);
         }
     }
     return {
@@ -396,11 +405,17 @@ const readDWARFInfoCUStart = (inBuffer, sections, offset) => {
         debugInformationEntry.attributes[attribute.name] = readDWARFAttribute(
             buffer,
             sections,
+            header,
             debugInformationEntry,
             attribute
         );
     }
     return {
+        sections: sections,
+        // Entries in .debug_ranges are relative to this.
+        baseAddress:
+            debugInformationEntry.attributes[DWARFEncodings.DW_AT_low_pc] ??
+            BigInt(0),
         buffer: buffer,
         header: header,
         abbreviations: abbreviations,
@@ -440,6 +455,7 @@ const readDWARFInfoCUFull = (compilationUnit, sections) => {
                     readDWARFAttribute(
                         buffer,
                         sections,
+                        header,
                         debugInformationEntry,
                         attribute
                     );
@@ -477,7 +493,10 @@ const readDWARFAbbreviationTable = (inBuffer, sections, offset) => {
     return abbreviations;
 };
 
-const readDWARFRanges = (inBuffer, sections, offset) => {
+// A range start of all ones sets a new base address instead of adding a range.
+const BASE_ADDRESS_SELECTION = BigInt("0xffffffffffffffff");
+
+const readDWARFRanges = (inBuffer, sections, offset, baseAddress) => {
     const ranges = [];
     const buffer = inBuffer.copy(sections[".debug_ranges"].offset + offset);
     let start;
@@ -485,8 +504,10 @@ const readDWARFRanges = (inBuffer, sections, offset) => {
     do {
         start = buffer.readBigUInt64();
         end = buffer.readBigUInt64();
-        if (start != end) {
-            ranges.push([start, end]);
+        if (start == BASE_ADDRESS_SELECTION) {
+            baseAddress = end;
+        } else if (start != end) {
+            ranges.push([baseAddress + start, baseAddress + end]);
         } else if (start == 0 && end == 0) {
             break;
         }
@@ -546,30 +567,30 @@ const readUConstant = (form, value) => {
 const readDWARFAttribute = (
     buffer,
     sections,
+    header,
     debugInformationEntry,
     attribute
 ) => {
     const form = attribute.form;
-    const value = readDWARFForm(buffer, form);
+    const value = readDWARFForm(buffer, form, header);
     switch (attribute.name) {
         case DWARFEncodings.DW_AT_name:
         case DWARFEncodings.DW_AT_comp_dir: {
             return readDWARFString(buffer, sections, form, value);
         }
         case DWARFEncodings.DW_AT_high_pc: {
+            // An address is the exclusive end PC. Only a constant is a size.
+            if (form === DWARFEncodings.DW_FORM_addr) return value;
             return (
                 debugInformationEntry.attributes[DWARFEncodings.DW_AT_low_pc] +
                 BigInt(readUConstant(form, value))
             );
         }
+        // DWARF 2/3 encode these section offsets as DW_FORM_data4/data8 (a
+        // Buffer here), DWARF 4 as DW_FORM_sec_offset (already a number).
+        case DWARFEncodings.DW_AT_stmt_list:
         case DWARFEncodings.DW_AT_ranges: {
-            // DWARF 2/3 encode this as DW_FORM_data4/data8 (a Buffer here),
-            // DWARF 4 as DW_FORM_sec_offset (already a number).
-            return readDWARFRanges(
-                buffer,
-                sections,
-                Number(readUConstant(form, value))
-            );
+            return Number(readUConstant(form, value));
         }
         case DWARFEncodings.DW_AT_decl_column:
         case DWARFEncodings.DW_AT_call_column:

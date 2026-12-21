@@ -164,7 +164,7 @@ const isRefOffset = (form) => {
     );
 };
 
-const readDWARFForm = (buffer, form) => {
+const readDWARFForm = (buffer, form, header) => {
     switch (form) {
         case DWARFEncodings.DW_FORM_addr: {
             return buffer.readBigUInt64();
@@ -227,6 +227,10 @@ const readDWARFForm = (buffer, form) => {
             return buffer.readULEB128();
         }
         case DWARFEncodings.DW_FORM_ref_addr: {
+            // DWARF 2 uses the address size. Later versions use the
+            // section offset size (four bytes for DWARF32).
+            if (header?.version === 2 && header.address_size === 8)
+                return buffer.readBigUInt64();
             return buffer.readUInt32();
         }
         case DWARFEncodings.DW_FORM_ref_sig8: {
@@ -239,7 +243,7 @@ const readDWARFForm = (buffer, form) => {
             return buffer.readUInt32();
         }
         case DWARFEncodings.DW_FORM_indirect: {
-            return readDWARFForm(buffer.readULEB128());
+            return readDWARFForm(buffer, buffer.readULEB128(), header);
         }
     }
 };
