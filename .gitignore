@@ -138,3 +138,5 @@ mongo-volume/
 # Docker bind-mount data directories
 /elasticsearch-data/
 /db/
+/postgres-data/
+/dist/

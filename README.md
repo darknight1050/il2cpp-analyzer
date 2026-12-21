@@ -94,29 +94,92 @@ Backtrace example:
 
 Useful commands for deploying the project to a server.
 
-### Importing the database from file
+### Database
 
-To import the database from a file, use the following command in container `db` (to run bash in it run `docker-compose exec db bash` when the database is running), put the database in `dbinit` folder and run:
+Crashes are stored in PostgreSQL, in a single `crashes` table. The app uses
+[Knex](https://knexjs.org) to access the database. Elasticsearch holds a
+searchable copy of part of each crash; PostgreSQL is the source of truth.
 
-```bash
-mongoimport --username=root -d analyzer -c crashes --jsonArray --authenticationDatabase admin --file=/docker-entrypoint-initdb.d/<filename>.json
-```
-
-### Reanalyze older crashes
-
-```bash
-yarn reanalyze
-```
-
-### Indexing existing documents in Elasticsearch
+The schema is defined by the Knex migrations in `src/migrations/`. The app
+applies pending migrations on startup. To apply them by hand, or to see their
+status:
 
 ```bash
-yarn dbindex
+docker compose run --rm app yarn migrate
+docker compose run --rm app npx knex --knexfile dist/knexfile.js migrate:status
 ```
 
-### Import data
-Put the data in `docker/dbinit` folder and run:
-(analyzer.crashes.json is the file with the data)
+To change the schema, add a new file to `src/migrations/`. Start the name with
+a timestamp (`YYYYMMDDHHMMSS_`) so that it sorts after the existing ones, and
+export `up` and `down`. Do not edit a migration that a deployment has already
+applied.
+
+Knex records each migration as `<name>.js`, also when it runs from the `.ts`
+source. Thus, the build and `yarn dev` can use the same database.
+
+Open a SQL shell:
+
 ```bash
-mongoimport --uri "mongodb://root:root@127.0.0.1:27027/analyzer?ssl=false&authSource=admin" --collection crashes --type json --file /docker-entrypoint-initdb.d/analyzer.crashes.json 
+docker compose exec postgres psql -U analyzer analyzer
 ```
+
+Back up and restore:
+
+```bash
+docker compose exec postgres pg_dump -U analyzer -Fc analyzer > analyzer.dump
+docker compose exec -T postgres pg_restore -U analyzer -d analyzer --clean < analyzer.dump
+```
+
+### Migrating from MongoDB
+
+Earlier versions stored crashes in MongoDB. To copy them into PostgreSQL:
+
+1. Add the `POSTGRES_*` settings from `.env.example` to `.env`. Keep the
+   `MONGO_*` settings as they are.
+2. Stop the app, so that no new crashes go to MongoDB during the copy:
+   `docker compose stop app`
+3. Start PostgreSQL and the old MongoDB:
+   `docker compose --profile migrate up -d postgres mongodb`
+4. Copy the crashes:
+   `docker compose run --rm --no-deps app yarn migrateFromMongo`
+5. Start the stack: `docker compose up -d`
+
+The copy only reads from MongoDB. You can stop it with Ctrl+C and continue it
+with the `--resume <id>` command that it prints. If you run it again, it skips
+crashes that are already in PostgreSQL. At the end it prints the crash count in
+both databases and lists any crashes that it could not copy.
+
+You do not need to rebuild the Elasticsearch index. Crash ids do not change.
+
+When you no longer need the old data, stop MongoDB with
+`docker compose --profile migrate down mongodb`, and then delete
+`MONGO_DATA_PATH`.
+
+### Maintenance scripts
+
+The scripts are in `src/scripts/`. Run them in the app container with `yarn`,
+for example `docker compose run --rm app yarn deleteOld`.
+
+| Script | What it does |
+| --- | --- |
+| `reanalyze` | Fills in the game version and the split stacktrace for crashes that do not have them. |
+| `recreateIndex` | Rebuilds the Elasticsearch index from PostgreSQL. `--resume <id>` continues a stopped run. |
+| `deleteOld` | Deletes crashes older than 150 days from PostgreSQL and Elasticsearch. |
+| `compact` | Runs `VACUUM` on the crashes table. `--full` also returns the space to the operating system, but blocks the table while it runs. |
+| `migrateFromMongo` | Copies crashes from MongoDB into PostgreSQL. See above. |
+
+## Development
+
+The code is TypeScript in `src/`. The build compiles it to `dist/`.
+
+| Command | What it does |
+| --- | --- |
+| `yarn dev` | Runs the app from `src/` and restarts it when a file changes. |
+| `yarn build` | Compiles `src/` to `dist/`. |
+| `yarn start` | Runs the app from `dist/`. |
+| `yarn typecheck` | Type checks `src/` and `test/`. |
+| `yarn test` | Runs the Jest tests. |
+
+In development, run a script from the source with `yarn tsx src/scripts/<name>.ts`.
+The Docker image runs `yarn build` in a build stage, so a type error fails the
+image build.

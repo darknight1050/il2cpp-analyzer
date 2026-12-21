@@ -1,12 +1,23 @@
 {
+    // Type checks everything, including the tests. `yarn typecheck`.
+    // The build (tsconfig.build.json) only emits src/.
     "compilerOptions": {
-        "checkJs": true,
-        "allowJs": true,
-        "module": "commonjs",
-        "typeRoots": [
-            "./node_modules/@types",
-            "./types"
-        ],
+        "target": "es2022",
+        "lib": ["es2022"],
+        // The project is CommonJS (no "type": "module" in package.json), so
+        // nodenext compiles imports to require() and allows extensionless
+        // relative imports.
+        "module": "nodenext",
+        "moduleResolution": "nodenext",
+        "types": ["node", "jest"],
+        "strict": true,
+        "noImplicitOverride": true,
+        "noFallthroughCasesInSwitch": true,
+        "forceConsistentCasingInFileNames": true,
+        "skipLibCheck": true,
+        "resolveJsonModule": true,
+        "sourceMap": true,
+        "noEmit": true
     },
-    "compileOnSave": false
+    "include": ["src", "test"]
 }

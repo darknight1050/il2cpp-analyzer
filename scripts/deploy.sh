@@ -2,7 +2,7 @@
 #
 # Deploys the latest code to the running docker compose stack.
 #
-# Only the app container is rebuilt and replaced - Elasticsearch and MongoDB
+# Only the app container is rebuilt and replaced - Elasticsearch and PostgreSQL
 # keep running untouched, so a code deploy never risks the data. If the new
 # container does not come up healthy, the previously running image is put back
 # and the checkout is restored.
