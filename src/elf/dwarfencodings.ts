@@ -168,9 +168,16 @@ export const isRefOffset = (form: number): boolean => {
 /** A value as read for a form: raw bytes for the data and block forms. */
 export type DWARFFormValue = bigint | number | boolean | string | Buffer;
 
+/** The fields of a unit header that decide the size of some forms. */
+export interface DWARFUnitFormat {
+    version: number;
+    address_size: number;
+}
+
 export const readDWARFForm = (
     buffer: PositionalBuffer,
-    form: number
+    form: number,
+    header?: DWARFUnitFormat
 ): DWARFFormValue | undefined => {
     switch (form) {
         case DWARFEncodings.DW_FORM_addr: {
@@ -234,6 +241,10 @@ export const readDWARFForm = (
             return buffer.readULEB128();
         }
         case DWARFEncodings.DW_FORM_ref_addr: {
+            // DWARF 2 uses the address size. Later versions use the
+            // section offset size (four bytes for DWARF32).
+            if (header?.version === 2 && header.address_size === 8)
+                return buffer.readBigUInt64();
             return buffer.readUInt32();
         }
         case DWARFEncodings.DW_FORM_ref_sig8: {
@@ -246,7 +257,7 @@ export const readDWARFForm = (
             return buffer.readUInt32();
         }
         case DWARFEncodings.DW_FORM_indirect: {
-            return readDWARFForm(buffer, buffer.readULEB128());
+            return readDWARFForm(buffer, buffer.readULEB128(), header);
         }
     }
 };

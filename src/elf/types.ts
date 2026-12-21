@@ -24,13 +24,3 @@ export const ULONG: StructType<number> = {
     },
     SIZE: 8,
 };
-
-export const SBYTE: StructType<number> = {
-    read(buffer, offset) {
-        return buffer.readInt8(offset);
-    },
-    write(value, context, offset) {
-        context.buffer.writeInt8(value, offset);
-    },
-    SIZE: 1,
-};
